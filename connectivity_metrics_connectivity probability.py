@@ -13,6 +13,7 @@ aoi = "Farnebofjarden"
 year = 2024
 input_dir = f"ndpi/results/{aoi}/wetland_water_masks"
 output_csv = f"cc_results/PC_results/{aoi}/pc_index_{year}.csv"
+os.makedirs(os.path.dirname(output_csv), exist_ok=True)
 beta = 0.001  # Adjust based on dispersal assumptions
 
 def calculate_pc_index(binary_raster_path, beta=0.001):
