@@ -4,7 +4,7 @@ import os
 import pandas as pd
 import re
 
-aoi = 'Lough_erne'
+aoi = 'Prypiat'
 input_dir = f'cc_results/wetlandwater_cc/{aoi}'
 output_dir = 'cc_results/spatial_join_analysis'
 output_file = f'{output_dir}/{aoi}_spatial_joins.csv'
@@ -104,66 +104,76 @@ print(f"Spatial join & fragmentation analysis saved to {output_file}")
 
 # PLOT TOTAL AREA, CONNECTED COMPONENTS, MERGES, AND FRAGMENTATIONS #######
 
-fig, ax1 = plt.subplots(figsize=(10, 6))
+# Create the first figure for the time series plot
+fig1, (ax_precip1, ax1) = plt.subplots(2, 1, figsize=(14, 12), sharex=True, gridspec_kw={'height_ratios': [1, 3]})
 
-# First y-axis: Connected components & events
-ax1.plot(results_df['date'], results_df['num_connected_components'], marker='o', linestyle='-', color='blue', label='Connected Components')
+# Top plot for precipitation (time series)
+ax_precip1.plot(results_df['date'], results_df['precipitation_mm'], marker='o', linestyle='--', color='dodgerblue', label='Precipitation (mm)')
+ax_precip1.set_ylabel('Precipitation (mm)')
+# ax_precip1.tick_params(axis='y', labelcolor='dodgerblue')
+ax_precip1.set_title(f'Spatial join analysis — {aoi}')
+# ax_precip1.legend(loc='upper left')
+
+# Secondary axis for total area
+ax2_precip = ax_precip1.twinx()
+ax2_precip.plot(results_df['date'], results_df['total_area'], marker='o', linestyle='-', color='grey', label='Water extent (m2)')
+ax2_precip.set_ylabel('Water extent (m2)')
+#ax2_precip.tick_params(axis='y')
+
+
+# Bottom plot for connected components & events (time series)
+
 ax1.plot(results_df['date'], results_df['num_merges'], marker='o', linestyle='-', color='green', label='Merges')
 ax1.plot(results_df['date'], results_df['num_fragmentations'], marker='o', linestyle='-', color='purple', label='Fragmentations')
 ax1.plot(results_df['date'], results_df['num_new_components'], marker='o', linestyle='-', color='orange', label='New Components')
-ax1.set_xlabel('Date')
-ax1.set_ylabel('Event Counts')
+ax1.set_ylabel('Counts')
 ax1.legend(loc='upper left')
+ax1.set_xlabel('Date')
 
-# Second y-axis: Total area
-ax2 = ax1.twinx()
-ax2.plot(results_df['date'], results_df['total_area'], marker='o', linestyle='-', color='grey', alpha=0.5, label='Total Area')
-ax2.set_ylabel('Total Area (ha)')
-ax2.legend(loc='upper right')
+ax1.plot(results_df['date'], results_df['num_connected_components'], marker='o', linestyle='-', color='#167591', label='Connected Components')
+ax1.set_ylabel('Connected Components')
 
-# Third y-axis: Precipitation
-ax3 = ax1.twinx()
-ax3.spines["right"].set_position(("axes", 1.1))
-ax3.plot(results_df['date'], results_df['precipitation_mm'], marker='o', linestyle='--', color='dodgerblue', label='Precipitation (mm)')
-ax3.set_ylabel('Precipitation (mm)', color='dodgerblue')
-ax3.tick_params(axis='y', labelcolor='dodgerblue')
-ax3.legend(loc='center right')
-
-plt.title(f'Fragmentation & Connectivity Analysis for {aoi}')
+# Adjust layout
+plt.xticks(rotation=45)
 plt.tight_layout()
+
+# Show the first plot (time series)
 plt.show()
 
+# PLOT STACKED BAR CHART ######
 
-##### PLOT STACKED BAR CHART ######
+# Create the second figure for the stacked bar chart
+fig2, (ax_precip2, ax2) = plt.subplots(2, 1, figsize=(14, 12), sharex=True, gridspec_kw={'height_ratios': [1, 3]})
 
-fig, ax1 = plt.subplots(figsize=(12, 6))
-bar_width = 0.8
+# Top plot for precipitation (stacked bar chart)
+ax_precip2.plot(results_df['date'], results_df['precipitation_mm'], marker='o', linestyle='--', color='dodgerblue', label='Precipitation (mm)')
+ax_precip2.set_ylabel('Precipitation (mm)')
+# ax_precip2.tick_params(axis='y', labelcolor='dodgerblue')
+ax_precip2.set_title(f'Spatial join analysis — {aoi}')
+# ax_precip2.legend(loc='upper left')
 
-# Stacked bars for component origins
-ax1.bar(results_df['date'], results_df['persistent_components'], width=bar_width, label='Persistent', color='skyblue')
-ax1.bar(results_df['date'], results_df['from_fragmentation'], bottom=results_df['persistent_components'], width=bar_width, label='Fragmentation', color='plum')
-ax1.bar(results_df['date'], results_df['from_merge'], bottom=results_df['persistent_components'] + results_df['from_fragmentation'], width=bar_width, label='Merge', color='seagreen')
-ax1.bar(results_df['date'], results_df['num_new_components'],
+# Secondary axis for total area
+ax2_precip = ax_precip2.twinx()
+ax2_precip.plot(results_df['date'], results_df['total_area'], marker='o', linestyle='-', color='grey', label='Water extent (m2)')
+ax2_precip.set_ylabel('Water extent (m2)')
+#ax2_precip.tick_params(axis='y')
+
+# Bottom plot for stacked bar chart of connected components
+bar_width = 1
+ax2.bar(results_df['date'], results_df['persistent_components'], width=bar_width, label='Persistent', color='skyblue')
+ax2.bar(results_df['date'], results_df['from_fragmentation'], bottom=results_df['persistent_components'], width=bar_width, label='Fragmentation', color='plum')
+ax2.bar(results_df['date'], results_df['from_merge'], bottom=results_df['persistent_components'] + results_df['from_fragmentation'], width=bar_width, label='Merge', color='seagreen')
+ax2.bar(results_df['date'], results_df['num_new_components'],
        bottom=results_df['persistent_components'] + results_df['from_fragmentation'] + results_df['from_merge'],
        width=bar_width, label='New', color='orange')
 
-ax1.set_ylabel('Number of Connected Components')
-ax1.set_xlabel('Date')
+ax2.set_ylabel('Number of Connected Components')
+ax2.set_xlabel('Date')
+ax2.legend(loc='upper left')
 
-# Second axis for total area
-ax2 = ax1.twinx()
-ax2.plot(results_df['date'], results_df['total_area'], marker='o', linestyle='-', color='grey', alpha=0.5, label='Total area')
-ax2.set_ylabel('Total Area (ha)')
-
-# Third axis for precipitation
-ax3 = ax1.twinx()
-ax3.spines["right"].set_position(("axes", 1.1))
-ax3.plot(results_df['date'], results_df['precipitation_mm'], marker='o', linestyle='--', color='dodgerblue', label='Precipitation (mm)')
-ax3.set_ylabel('Precipitation (mm)', color='dodgerblue')
-ax3.tick_params(axis='y', labelcolor='dodgerblue')
-
-ax1.set_title(f'Connected Component Origins Over Time — {aoi}')
-ax1.legend(loc='upper left')
+# Adjust layout
 plt.xticks(rotation=45)
 plt.tight_layout()
+
+# Show the second plot (stacked bar chart)
 plt.show()

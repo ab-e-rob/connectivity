@@ -13,8 +13,8 @@ output_folder = "europe_precip/precip_results"
 os.makedirs(output_folder, exist_ok=True)
 
 # List of wetlands to process
-#wetlands = [f.split(".")[0] for f in os.listdir(study_area_folder) if f.endswith(".shp")]
-wetlands = ['Farnebofjarden']
+wetlands = [f.split(".")[0] for f in os.listdir(study_area_folder) if f.endswith(".shp")]
+#wetlands = ['Farnebofjarden']
 
 # Open dataset (don't load into memory yet)
 print(f"Opening NetCDF: {nc_file}")

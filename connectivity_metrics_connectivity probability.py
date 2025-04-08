@@ -14,9 +14,11 @@ year = 2024
 input_dir = f"ndpi/results/{aoi}/wetland_water_masks"
 output_csv = f"cc_results/PC_results/{aoi}/pc_index_{year}.csv"
 os.makedirs(os.path.dirname(output_csv), exist_ok=True)
-beta = 0.001  # Adjust based on dispersal assumptions
+beta = 0.01  # Adjust based on dispersal assumptions
+
 
 def calculate_pc_index(binary_raster_path, beta=0.001):
+
     with rasterio.open(binary_raster_path) as src:
         binary_data = src.read(1)
         transform = src.transform
@@ -72,14 +74,16 @@ print(f"--- PC Indexes for AOI: {aoi} in {year} ---\n")
 
 for path in input_files:
     fname = os.path.basename(path)
+    date_str = re.search(r'(\d{8})T', fname).group(1)
+    date = datetime.strptime(date_str, '%Y%m%d').date()
     pc = calculate_pc_index(path, beta)
-    results.append((fname, pc))
-    print(f"{fname}: PC = {pc:.6f}")
+    results.append((fname, date, pc))
+    print(f"{fname}: Date = {date}, PC = {pc:.6f}")
 
 # Save to CSV
 with open(output_csv, 'w', newline='') as csvfile:
     writer = csv.writer(csvfile)
-    writer.writerow(['filename', 'pc_index'])
+    writer.writerow(['filename', 'date', 'pc_index'])
     writer.writerows(results)
 
 print(f"\n✅ Results saved to: {output_csv}")
