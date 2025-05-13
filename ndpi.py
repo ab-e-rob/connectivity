@@ -16,7 +16,6 @@ wetland_name = 'Shatsk'
 input_dir = f"sar_imagery/{wetland_name}_sar"
 output_dir = f"ndpi/results/{wetland_name}/flooded_vegetation_masks"
 mask_output_path = f"ndpi/results/inundation_potential_{wetland_name}_{year}.tif"
-output_variance_map_path = f"ndpi/results/variance_map_{wetland_name}_{year}.tif"
 
 os.makedirs(output_dir, exist_ok=True)
 

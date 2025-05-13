@@ -1,179 +1,294 @@
+# Wetland connectivity and fragmentation analysis with flood retention metrics
+
 import geopandas as gpd
+import pandas as pd
+import networkx as nx
 import matplotlib.pyplot as plt
 import os
-import pandas as pd
 import re
+from shapely.geometry import Point
+from shapely.ops import unary_union
+from matplotlib.gridspec import GridSpec
+import matplotlib.dates as mdates
+import rasterio
+from rasterio import features
+from shapely.geometry import LineString
 
-aoi = 'Prypiat'
+# --- USER PARAMETERS ---
+aoi = 'Lough_erne'
 input_dir = f'cc_results/wetlandwater_cc/{aoi}'
 output_dir = 'cc_results/spatial_join_analysis'
-output_file = f'{output_dir}/{aoi}_spatial_joins.csv'
-
-# Ensure output directory exists
+precip_file = 'europe_precip/precip_results/aggregated_precipitation_eobs.csv'
 os.makedirs(output_dir, exist_ok=True)
+output_file = f'{output_dir}/{aoi}_spatial_joins_with_graph.csv'
+flow_acc_path = 'flow_accumulation_raster/hyd_eu_acc_15s.tif'
 
-# Initialize result storage
-results_list = []
-buffer_distance = 0  # set to 0 for now to avoid artificial merges
-min_overlap_area = 1  # set a threshold for meaningful intersection
+# Check if output already exists
+if os.path.exists(output_file):
+    print(f"Output file already exists: {output_file}\nSkipping spatial analysis and going directly to plotting.")
+    results_df = pd.read_csv(output_file, parse_dates=['date'])
+else:
+    flow_acc_raster = rasterio.open(flow_acc_path)
 
-# Ensure previous_gdf includes a unique ID for tracking
-previous_gdf = None
+    def sample_flow_between(geom1, geom2, raster):
+        line = LineString([geom1.centroid, geom2.centroid])
+        # Generate evenly spaced points along the line
+        num_points = 50
+        points = [line.interpolate(i / (num_points - 1), normalized=True) for i in range(num_points)]
 
-for file in sorted(os.listdir(input_dir)):
-    if file.endswith('.shp'):
+        values = []
+        for point in points:
+            row, col = raster.index(point.x, point.y)
+            try:
+                value = raster.read(1)[row, col]
+                if value > 0:
+                    values.append(value)
+            except IndexError:
+                continue
+
+        return max(values) if values else 1  # Use max accumulation value along the line
+
+    # --- LOAD PRECIPITATION ---
+    precip_df = pd.read_csv(precip_file, parse_dates=['time'])
+    if aoi in precip_df.columns:
+        precip_df = precip_df[['time', aoi]].rename(columns={aoi: 'precip_mm'})
+    else:
+        raise ValueError(f"Precipitation data for {aoi} not found in precip file.")
+
+    # --- INITIALIZE STORAGE ---
+    results = []
+    previous_gdf = None
+    buffer_distance = 0  # to prevent artificial merging
+
+    # --- FILE LOOP ---
+    for file in sorted(os.listdir(input_dir)):
+        if not file.endswith('.shp'):
+            continue
+
         gdf = gpd.read_file(os.path.join(input_dir, file)).to_crs(epsg=3035)
         gdf['component_id'] = gdf.index
+        gdf['area'] = gdf.geometry.area
         date_str = re.search(r'(\d{8})', file).group(1)
+        date = pd.to_datetime(date_str, format='%Y%m%d')
 
-        gdf["geometry"] = gdf.geometry.buffer(buffer_distance)
-        total_area = gdf.area.sum()
+        gdf['geometry'] = gdf.geometry.buffer(buffer_distance)
+        total_area = gdf['area'].sum()
         num_connected_components = len(gdf)
 
-        num_merges = 0
-        num_fragmentations = 0
-        num_new_components = 0
-        persistent_components = 0
-        from_fragmentation = 0
-        from_merge = 0
+        # --- GRAPH CONSTRUCTION ---
+        G = nx.Graph()
+        for idx, row in gdf.iterrows():
+            G.add_node(idx, area=row['area'], geometry=row['geometry'])
 
+        edge_threshold = 10  # in meters
+        for i, geom1 in gdf.geometry.items():
+            for j, geom2 in gdf.geometry.items():
+                if i >= j:
+                    continue
+                distance = geom1.distance(geom2)
+                if geom1.intersects(geom2) or distance <= edge_threshold:
+                    # Assign edge weight based on distance (or hydrological criteria)
+                    weight = 1 / (distance + 1)  # Inverse of distance, could refine with more hydrological factors
+                    # flow_value = sample_flow_between(geom1, geom2, flow_acc_raster)
+                    # weight = flow_value  # or normalize: weight = flow_value / max_possible_value
+                    G.add_edge(i, j, weight=weight)
+
+        # --- GRAPH METRICS AND CENTRALITY ---
+        components = list(nx.connected_components(G))
+        component_areas = [sum(G.nodes[n]['area'] for n in comp) for comp in components]
+
+        # Betweenness and closeness centrality
+        betweenness = nx.betweenness_centrality(G, weight='weight')
+        closeness = nx.closeness_centrality(G, distance='weight')
+
+        # Compute graph metrics
+        graph_metrics = {
+            'graph_num_components': len(components),
+            'graph_largest_component_area': max(component_areas) / 10000,
+            'graph_mean_component_area': (sum(component_areas) / len(component_areas)) / 10000,
+            'graph_edges': G.number_of_edges(),
+            'graph_betweenness': sum(betweenness.values()),
+            'graph_closeness': sum(closeness.values()),
+        }
+
+        # --- SPATIAL JOIN FOR CHANGE DETECTION ---
+        num_merges = num_fragmentations = num_new = persistent = 0
         if previous_gdf is not None:
-            previous_gdf["geometry"] = previous_gdf.geometry.buffer(buffer_distance)
-            join_df = gpd.sjoin(gdf, previous_gdf, how='left', predicate='intersects', lsuffix='curr', rsuffix='prev')
+            # Buffer previous geometries by 5 meters to allow small tolerance in overlap
+            prev_buffered = previous_gdf.copy()
+            prev_buffered['geometry'] = prev_buffered.geometry.buffer(25)
 
+            # Spatial join with buffered previous geometries
+            join_df = gpd.sjoin(gdf, prev_buffered, how='left', predicate='intersects', lsuffix='curr', rsuffix='prev')
             join_df = join_df.dropna(subset=['component_id_prev'])
-            joined_ids = join_df[['component_id_curr', 'component_id_prev']]
 
-            # Groupings
-            frag_group = joined_ids.groupby('component_id_prev')['component_id_curr'].nunique()
-            merge_group = joined_ids.groupby('component_id_curr')['component_id_prev'].nunique()
+            # Identify 1-to-1 component matches
+            grouped = join_df[['component_id_curr', 'component_id_prev']]
+            one_to_one_matches = grouped.groupby('component_id_curr')['component_id_prev'].nunique() == 1
+            reverse_matches = grouped.groupby('component_id_prev')['component_id_curr'].nunique() == 1
 
-            # Fragmentations: 1 previous ➝ many current
-            num_fragmentations = (frag_group > 1).sum()
-            from_fragmentation = (frag_group > 1).sum()
+            # Merge both masks
+            curr_ids = one_to_one_matches[one_to_one_matches].index
+            prev_ids = reverse_matches[reverse_matches].index
 
-            # Merges: many previous ➝ 1 current
+            # Keep only those curr_ids where the match was truly 1-to-1
+            truly_persistent_ids = grouped[
+                grouped['component_id_curr'].isin(curr_ids) &
+                grouped['component_id_prev'].isin(prev_ids)
+                ]['component_id_curr'].unique()
+
+            # Track persistent components
+            persistent = len(truly_persistent_ids)
+
+            # Fragmentation logic
+            fragmented_ids = grouped[~grouped['component_id_curr'].isin(truly_persistent_ids)]['component_id_curr'].unique()
+            num_fragmentations = len(fragmented_ids)
+
+            # New components
+            matched_ids = set(grouped['component_id_curr'])
+            num_new = len(set(gdf['component_id']) - matched_ids)
+
+            # Merges
+            merge_group = grouped.groupby('component_id_curr')['component_id_prev'].nunique()
             num_merges = (merge_group > 1).sum()
-            from_merge = (merge_group > 1).sum()
 
-            # Persistent: 1 prev ➝ 1 curr (exact match)
-            persistent_matches = joined_ids.groupby('component_id_curr')['component_id_prev'].nunique()
-            persistent_components = (persistent_matches == 1).sum()
+        # --- MATCH PRECIPITATION ---
+        precip_value = precip_df.loc[precip_df['time'] == date, 'precip_mm']
+        precip_mm = precip_value.values[0] if not precip_value.empty else None
 
-            prev_matched_ids = set(joined_ids['component_id_curr'])
-            all_current_ids = set(gdf['component_id'])
-            new_components = all_current_ids - prev_matched_ids
-            num_new_components = len(new_components)
-
-        # Append to results
-        results_list.append({
-            'date': date_str,
-            'total_area': total_area,
+        # --- STORE ---
+        results.append({
+            'date': date,
+            'total_area': total_area / 10000,
             'num_connected_components': num_connected_components,
             'num_merges': num_merges,
             'num_fragmentations': num_fragmentations,
-            'num_new_components': num_new_components,
-            'persistent_components': persistent_components,
-            'from_fragmentation': from_fragmentation,
-            'from_merge': from_merge
+            'num_new_components': num_new,
+            'persistent_components': persistent,
+            **graph_metrics,
+            'precip_mm': precip_mm,
         })
+
+        # --- INIT OUTPUT DIR FOR SHAPEFILES ---
+        shapefile_out_dir = f'{output_dir}/shapefiles/{aoi}'
+        os.makedirs(shapefile_out_dir, exist_ok=True)
+
+        # --- ASSIGN UNIQUE COMPONENT ID PER GRAPH COMPONENT ---
+        component_id_map = {}
+        for comp_id, comp in enumerate(components):
+            for idx in comp:
+                component_id_map[idx] = f'{date_str}_{comp_id}'  # unique per date
+
+        gdf['comp_id'] = gdf.index.map(component_id_map)
+        gdf['btwns'] = gdf.index.map(betweenness)
+        gdf['closen'] = gdf.index.map(closeness)
+
+        # --- INIT STATUS FIELD ---
+        gdf['status'] = 'new'  # default
+
+        if previous_gdf is not None:
+            gdf.loc[gdf['component_id'].isin(truly_persistent_ids), 'status'] = 'persst'
+            gdf.loc[gdf['component_id'].isin(fragmented_ids), 'status'] = 'fragm'
+            gdf.loc[gdf['component_id'].isin(merge_group[merge_group > 1].index), 'status'] = 'merge'
+
+        # --- TRIM FIELD NAMES TO ≤10 CHARACTERS ---
+        gdf = gdf.rename(columns={
+            'comp_id': 'cmp_id',
+            'btwns': 'btwns',
+            'closen': 'closen',
+            'status': 'status'
+        })
+
+        # --- EXPORT TO SHAPEFILE ---
+        out_shapefile = os.path.join(shapefile_out_dir, f'{date_str}_labelled_comps.shp')
+        gdf[['cmp_id', 'btwns', 'closen', 'status', 'geometry']].to_file(out_shapefile)
 
         previous_gdf = gdf.copy()
 
-# Convert results to DataFrame
-results_df = pd.DataFrame(results_list)
-results_df['date'] = pd.to_datetime(results_df['date'], format='%Y%m%d')
 
-### LOAD PRECIPITATION DATA AND ADD TO RESULTS_DF #######
+    # --- SAVE & PLOT ---
+    results_df = pd.DataFrame(results)
+    results_df.to_csv(output_file, index=False)
 
-# Load precipitation data
-precip_df = pd.read_csv('europe_precip/precip_results/aggregated_precipitation_eobs.csv')
-precip_df['time'] = pd.to_datetime(precip_df['time'])
-precip_df.set_index('time', inplace=True)
+# --- FULL PLOTTING BLOCK WITH 4 PANELS ---
+fig = plt.figure(figsize=(18, 14))
+gs = GridSpec(4, 1, height_ratios=[1, 1, 1, 2], hspace=0.4)
 
-# Get precipitation values for the current AOI
-if aoi not in precip_df.columns:
-    raise ValueError(f"{aoi} not found in precipitation CSV columns.")
+dates = results_df['date']
 
-results_df['precipitation_mm'] = results_df['date'].map(precip_df[aoi])
+# --- PLOT 1: Precipitation ---
+ax0 = fig.add_subplot(gs[0])
+ax0.plot(dates, results_df['precip_mm'], color='#2a67b8', label='Precipitation (mm)', marker='o')
+ax0.set_ylabel('Precipitation (mm)', fontsize=14)
+ax0.set_title(f'Total catchment precipitation - {aoi}', fontsize=14)
+ax0.legend(loc='upper right', fontsize=13)
+ax0.tick_params(axis='both', which='major', labelsize=14)
+ax0.xaxis.set_major_locator(mdates.MonthLocator())
+ax0.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m'))
+ax0.set_xticks([])
 
-
-# Save results
-results_df.to_csv(output_file, index=False)
-print(f"Spatial join & fragmentation analysis saved to {output_file}")
-
-# PLOT TOTAL AREA, CONNECTED COMPONENTS, MERGES, AND FRAGMENTATIONS #######
-
-# Create the first figure for the time series plot
-fig1, (ax_precip1, ax1) = plt.subplots(2, 1, figsize=(14, 12), sharex=True, gridspec_kw={'height_ratios': [1, 3]})
-
-# Top plot for precipitation (time series)
-ax_precip1.plot(results_df['date'], results_df['precipitation_mm'], marker='o', linestyle='--', color='dodgerblue', label='Precipitation (mm)')
-ax_precip1.set_ylabel('Precipitation (mm)')
-# ax_precip1.tick_params(axis='y', labelcolor='dodgerblue')
-ax_precip1.set_title(f'Spatial join analysis — {aoi}')
-# ax_precip1.legend(loc='upper left')
-
-# Secondary axis for total area
-ax2_precip = ax_precip1.twinx()
-ax2_precip.plot(results_df['date'], results_df['total_area'], marker='o', linestyle='-', color='grey', label='Water extent (m2)')
-ax2_precip.set_ylabel('Water extent (m2)')
-#ax2_precip.tick_params(axis='y')
+# --- PLOT 2: Water Extent and Maximum Component Size ---
+ax1 = fig.add_subplot(gs[1])
+ax1.plot(dates, results_df['total_area'], color='#732a6e', linestyle='--', marker='x', label='Water Extent')
+ax1.plot(dates, results_df['graph_largest_component_area'], label='Largest Component Area (m²)', color='#ba5fb4', linestyle=':', marker='o')
+ax1.set_ylabel('Area (ha)', fontsize=14)
+ax1.legend(loc='upper right', fontsize=13)
+ax1.set_xticks([])
+ax1.tick_params(axis='y', which='major', labelsize=14)
 
 
-# Bottom plot for connected components & events (time series)
+ax1.set_title(f'Water Extent and Maximum Component Size', fontsize=14)
+#ax1.xaxis.set_major_locator(mdates.MonthLocator())
+#ax1.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m'))
 
-ax1.plot(results_df['date'], results_df['num_merges'], marker='o', linestyle='-', color='green', label='Merges')
-ax1.plot(results_df['date'], results_df['num_fragmentations'], marker='o', linestyle='-', color='purple', label='Fragmentations')
-ax1.plot(results_df['date'], results_df['num_new_components'], marker='o', linestyle='-', color='orange', label='New Components')
-ax1.set_ylabel('Counts')
-ax1.legend(loc='upper left')
-ax1.set_xlabel('Date')
+# --- PLOT 3: Betweenness and Closeness ---
+ax2 = fig.add_subplot(gs[2])
+line1, = ax2.plot(dates, results_df['graph_betweenness'], label='Betweenness Centrality', color='#d1640a', linestyle='-', marker='s')
+ax2.set_ylabel('Betweenness Centrality', fontsize=14)
+#ax2.set_xlabel('Date', fontsize=16)
 
-ax1.plot(results_df['date'], results_df['num_connected_components'], marker='o', linestyle='-', color='#167591', label='Connected Components')
-ax1.set_ylabel('Connected Components')
+ax2b = ax2.twinx()
+line2, = ax2b.plot(dates, results_df['graph_closeness'], label='Closeness Centrality', color='#f5b964', linestyle='--', marker='D')
+ax2b.set_ylabel('Closeness Centrality', fontsize=14)
+ax2b.tick_params(axis='y', labelsize=14)
 
-# Adjust layout
-plt.xticks(rotation=45)
+ax2.set_title(f'Betweenness and Closeness Centrality', fontsize=14)
+ax2.xaxis.set_major_locator(mdates.MonthLocator())
+ax2.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m'))
+ax2.tick_params(axis='y', which='major', labelsize=14)
+ax2.set_xticks([])
+
+# Combine legends
+lines = [line1, line2]
+labels = [line.get_label() for line in lines]
+ax2.legend(lines, labels, loc='upper right', fontsize=13)
+
+
+# --- PLOT 4: Stacked Bar for Spatial Join Types ---
+ax3 = fig.add_subplot(gs[3])
+ax3.bar(dates, results_df['persistent_components'], label='Persistent', color='skyblue', width=2)
+ax3.bar(dates, results_df['num_fragmentations'], bottom=results_df['persistent_components'], label='Fragmentation',
+        color='violet', width=2)
+bottom_merge = results_df['persistent_components'] + results_df['num_fragmentations']
+ax3.bar(dates, results_df['num_merges'], bottom=bottom_merge, label='Merge', color='mediumseagreen', width=2)
+bottom_new = bottom_merge + results_df['num_merges']
+ax3.bar(dates, results_df['num_new_components'], bottom=bottom_new, label='New', color='#d97a4e', width=2)
+
+ax3.set_ylabel('Number of Connected Components', fontsize=14)
+#ax3.set_xlabel('Date', fontsize=16)
+ax3.set_title(f'Spatial Join Analysis — {aoi}', fontsize=16)
+ax3.tick_params(axis='both', which='major', labelsize=14)
+ax3.legend(loc='upper right', fontsize=13)
+ax3.xaxis.set_major_locator(mdates.MonthLocator())
+ax3.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m'))
+ax3.tick_params(axis='y',labelsize=14)
+plt.xticks(rotation=45, fontsize=14)
+
+# head title
+#fig.suptitle(f"{aoi}", fontsize=16)
+
+# save fig
+plt.savefig(f'figures/cc_analysis/{aoi}_spatial_join_analysis.svg', bbox_inches='tight')
+
 plt.tight_layout()
-
-# Show the first plot (time series)
-plt.show()
-
-# PLOT STACKED BAR CHART ######
-
-# Create the second figure for the stacked bar chart
-fig2, (ax_precip2, ax2) = plt.subplots(2, 1, figsize=(14, 12), sharex=True, gridspec_kw={'height_ratios': [1, 3]})
-
-# Top plot for precipitation (stacked bar chart)
-ax_precip2.plot(results_df['date'], results_df['precipitation_mm'], marker='o', linestyle='--', color='dodgerblue', label='Precipitation (mm)')
-ax_precip2.set_ylabel('Precipitation (mm)')
-# ax_precip2.tick_params(axis='y', labelcolor='dodgerblue')
-ax_precip2.set_title(f'Spatial join analysis — {aoi}')
-# ax_precip2.legend(loc='upper left')
-
-# Secondary axis for total area
-ax2_precip = ax_precip2.twinx()
-ax2_precip.plot(results_df['date'], results_df['total_area'], marker='o', linestyle='-', color='grey', label='Water extent (m2)')
-ax2_precip.set_ylabel('Water extent (m2)')
-#ax2_precip.tick_params(axis='y')
-
-# Bottom plot for stacked bar chart of connected components
-bar_width = 1
-ax2.bar(results_df['date'], results_df['persistent_components'], width=bar_width, label='Persistent', color='skyblue')
-ax2.bar(results_df['date'], results_df['from_fragmentation'], bottom=results_df['persistent_components'], width=bar_width, label='Fragmentation', color='plum')
-ax2.bar(results_df['date'], results_df['from_merge'], bottom=results_df['persistent_components'] + results_df['from_fragmentation'], width=bar_width, label='Merge', color='seagreen')
-ax2.bar(results_df['date'], results_df['num_new_components'],
-       bottom=results_df['persistent_components'] + results_df['from_fragmentation'] + results_df['from_merge'],
-       width=bar_width, label='New', color='orange')
-
-ax2.set_ylabel('Number of Connected Components')
-ax2.set_xlabel('Date')
-ax2.legend(loc='upper left')
-
-# Adjust layout
-plt.xticks(rotation=45)
-plt.tight_layout()
-
-# Show the second plot (stacked bar chart)
 plt.show()
